@@ -1,0 +1,123 @@
+name: build-book
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "phases/**"
+      - "book/**"
+      - "scripts/build_book.py"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  book:
+    name: Build and Publish the Book
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python 3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js for optional Mermaid CLI
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        continue-on-error: true
+        with:
+          node-version: "22"
+
+      - name: Install Mermaid CLI (optional)
+        continue-on-error: true
+        shell: bash
+        run: npm install -g @mermaid-js/mermaid-cli
+
+      - name: Install Pandoc from official release
+        shell: bash
+        run: |
+          set -euo pipefail
+          PANDOC_VERSION="3.6.4"
+          PANDOC_ASSET="pandoc-${PANDOC_VERSION}-1-amd64.deb"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "${PANDOC_ASSET}" \
+            "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/${PANDOC_ASSET}"
+          curl -fsSL --retry 3 --retry-delay 2 -o SHA256SUMS \
+            "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/SHA256SUMS"
+
+          EXPECTED_SHA256="$(awk -v asset="${PANDOC_ASSET}" '
+            {
+              name = $2
+              sub(/^\*/, "", name)
+              if (name == asset) {
+                print $1
+                found = 1
+                exit
+              }
+            }
+            END {
+              if (!found) exit 1
+            }
+          ' SHA256SUMS)"
+
+          test -n "${EXPECTED_SHA256}"
+          echo "${EXPECTED_SHA256}  ${PANDOC_ASSET}" | sha256sum --check --strict
+          sudo dpkg -i "${PANDOC_ASSET}"
+
+      - name: Install PDF build dependencies
+        if: github.event_name != 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-xetex \
+            texlive-latex-extra \
+            texlive-fonts-recommended \
+            fonts-dejavu-core \
+            fonts-dejavu-extra \
+            librsvg2-bin
+
+      - name: Build EPUB volumes
+        if: github.event_name == 'push'
+        shell: bash
+        run: python3 scripts/build_book.py
+
+      - name: Build EPUB and PDF volumes
+        if: github.event_name != 'push'
+        shell: bash
+        run: python3 scripts/build_book.py --pdf
+
+      - name: Upload EPUB artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: book-epub
+          path: dist/book/**/*.epub
+          if-no-files-found: error
+
+      - name: Upload PDF artifacts
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: book-pdf
+          path: dist/book/**/*.pdf
+          if-no-files-found: error
+
+      - name: Attach book files to GitHub Release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t book_files < <(find dist/book -type f \( -name '*.epub' -o -name '*.pdf' \) -print)
+          if [ "${#book_files[@]}" -eq 0 ]; then
+            echo "No EPUB or PDF files found under dist/book" >&2
+            exit 1
+          fi
+          gh release upload "${{ github.event.release.tag_name }}" "${book_files[@]}" --clobber
